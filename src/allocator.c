@@ -22,18 +22,32 @@
 
 _Static_assert(sizeof(BlockHeader) % 16U == 0U, "BlockHeader must remain 16-byte aligned");
 
-static size_t align16(size_t n) {
+static int align16_checked(size_t n, size_t *out) {
     if (n == 0U) {
-        return 16U;
+        *out = 16U;
+        return 0;
     }
-    return (n + 15U) & ~((size_t)15U);
+    if (n > SIZE_MAX - 15U) {
+        return -1;
+    }
+    *out = (n + 15U) & ~((size_t)15U);
+    return 0;
 }
 
-static size_t round_up_page(size_t n) {
+static int round_up_page_checked(size_t n, size_t *out) {
     long ps = sysconf(_SC_PAGESIZE);
     size_t page = (ps > 0) ? (size_t)ps : 4096U;
     size_t rem = n % page;
-    return (rem == 0U) ? n : (n + (page - rem));
+    if (rem == 0U) {
+        *out = n;
+        return 0;
+    }
+    size_t add = page - rem;
+    if (n > SIZE_MAX - add) {
+        return -1;
+    }
+    *out = n + add;
+    return 0;
 }
 
 static uint8_t *payload_ptr(BlockHeader *blk) {
@@ -53,7 +67,30 @@ static int verify_footer_canary(const BlockHeader *blk) {
     return canary == FOOTER_CANARY;
 }
 
-static void split_block(BlockHeader *blk, size_t needed_aligned, size_t raw_req) {
+static BlockHeader *coalesce_unlocked(BlockHeader *blk) {
+    if (blk->next != NULL && blk->next->is_free) {
+        BlockHeader *rhs = blk->next;
+        blk->size += sizeof(BlockHeader) + FOOTER_SIZE + rhs->size;
+        blk->next = rhs->next;
+        if (rhs->next != NULL) {
+            rhs->next->prev = blk;
+        }
+    }
+    if (blk->prev != NULL && blk->prev->is_free) {
+        BlockHeader *lhs = blk->prev;
+        lhs->size += sizeof(BlockHeader) + FOOTER_SIZE + blk->size;
+        lhs->next = blk->next;
+        if (blk->next != NULL) {
+            blk->next->prev = lhs;
+        }
+        blk = lhs;
+    }
+    blk->requested_size = 0U;
+    write_footer_canary(blk);
+    return blk;
+}
+
+static void split_block_unlocked(BlockHeader *blk, size_t needed_aligned, size_t raw_req) {
     size_t overhead = sizeof(BlockHeader) + FOOTER_SIZE;
     if (blk->size >= needed_aligned + overhead + MIN_SPLIT_PAYLOAD) {
         uint8_t *next_addr = payload_ptr(blk) + needed_aligned + FOOTER_SIZE;
@@ -70,14 +107,18 @@ static void split_block(BlockHeader *blk, size_t needed_aligned, size_t raw_req)
         }
         blk->next = tail;
         blk->size = needed_aligned;
-        write_footer_canary(tail);
+        if (tail->next != NULL && tail->next->is_free) {
+            (void)coalesce_unlocked(tail);
+        } else {
+            write_footer_canary(tail);
+        }
     }
     blk->requested_size = raw_req;
     blk->is_free = 0;
     write_footer_canary(blk);
 }
 
-static BlockHeader *find_candidate(ArenaAllocator *arena, size_t needed) {
+static BlockHeader *find_candidate_unlocked(ArenaAllocator *arena, size_t needed) {
     BlockHeader *cur = arena->head;
     BlockHeader *best = NULL;
 
@@ -104,46 +145,115 @@ static BlockHeader *find_candidate(ArenaAllocator *arena, size_t needed) {
     return best;
 }
 
-static BlockHeader *coalesce(BlockHeader *blk) {
-    if (blk->next != NULL && blk->next->is_free) {
-        BlockHeader *rhs = blk->next;
-        blk->size += sizeof(BlockHeader) + FOOTER_SIZE + rhs->size;
-        blk->next = rhs->next;
-        if (rhs->next != NULL) {
-            rhs->next->prev = blk;
-        }
+static BlockHeader *block_from_payload_unlocked(const ArenaAllocator *arena, void *ptr, AllocStatus *status_out) {
+    uintptr_t p = (uintptr_t)ptr;
+    uintptr_t start = (uintptr_t)arena->base;
+    uintptr_t end = start + arena->arena_size;
+    if (p < start + sizeof(BlockHeader) || p >= end) {
+        *status_out = ALLOC_ERR_OUT_OF_ARENA;
+        return NULL;
     }
-    if (blk->prev != NULL && blk->prev->is_free) {
-        BlockHeader *lhs = blk->prev;
-        lhs->size += sizeof(BlockHeader) + FOOTER_SIZE + blk->size;
-        lhs->next = blk->next;
-        if (blk->next != NULL) {
-            blk->next->prev = lhs;
-        }
-        blk = lhs;
+    if (((p - start) & 15U) != 0U) {
+        *status_out = ALLOC_ERR_INVALID_MAGIC;
+        return NULL;
     }
-    blk->requested_size = 0U;
-    write_footer_canary(blk);
-    return blk;
+
+    size_t max_blocks = arena->arena_size / sizeof(BlockHeader);
+    size_t visited = 0U;
+    BlockHeader *cur = arena->head;
+    while (cur != NULL && visited <= max_blocks) {
+        if (cur->magic != BLOCK_MAGIC) {
+            *status_out = ALLOC_ERR_INVALID_MAGIC;
+            return NULL;
+        }
+        if (payload_ptr(cur) == (uint8_t *)ptr) {
+            if (!verify_footer_canary(cur)) {
+                *status_out = ALLOC_ERR_CANARY_CORRUPTED;
+                return NULL;
+            }
+            if (cur->is_free) {
+                *status_out = ALLOC_ERR_DOUBLE_FREE;
+                return NULL;
+            }
+            *status_out = ALLOC_OK;
+            return cur;
+        }
+        cur = cur->next;
+        visited++;
+    }
+    *status_out = ALLOC_ERR_INVALID_MAGIC;
+    return NULL;
+}
+
+static void *malloc_unlocked(ArenaAllocator *arena, size_t size) {
+    if (arena == NULL || arena->base == NULL) {
+        return NULL;
+    }
+    size_t needed = 0U;
+    if (align16_checked(size, &needed) != 0 || needed >= arena->arena_size) {
+        return NULL;
+    }
+    BlockHeader *cand = find_candidate_unlocked(arena, needed);
+    if (cand == NULL) {
+        return NULL;
+    }
+    split_block_unlocked(cand, needed, size);
+    return payload_ptr(cand);
+}
+
+static AllocStatus free_checked_unlocked(ArenaAllocator *arena, void *ptr) {
+    if (arena == NULL || arena->base == NULL) {
+        return ALLOC_ERR_OUT_OF_ARENA;
+    }
+    if (ptr == NULL) {
+        return ALLOC_OK;
+    }
+    AllocStatus st = ALLOC_OK;
+    BlockHeader *blk = block_from_payload_unlocked(arena, ptr, &st);
+    if (blk == NULL) {
+        return st;
+    }
+    blk->is_free = 1;
+    (void)coalesce_unlocked(blk);
+    return ALLOC_OK;
 }
 
 int alloc_init(ArenaAllocator *arena, size_t min_bytes, AllocPolicy policy) {
     if (arena == NULL) {
         return -1;
     }
-    size_t min_payload = align16(min_bytes < 4096U ? 4096U : min_bytes);
-    size_t total = round_up_page(sizeof(BlockHeader) + min_payload + FOOTER_SIZE);
+    memset(arena, 0, sizeof(*arena));
+
+    size_t min_req = (min_bytes < 4096U) ? 4096U : min_bytes;
+    size_t min_payload = 0U;
+    if (align16_checked(min_req, &min_payload) != 0) {
+        return -1;
+    }
+    size_t overhead = sizeof(BlockHeader) + FOOTER_SIZE;
+    if (min_payload > SIZE_MAX - overhead) {
+        return -1;
+    }
+    size_t total = 0U;
+    if (round_up_page_checked(min_payload + overhead, &total) != 0) {
+        return -1;
+    }
     void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
+        return -1;
+    }
+
+    if (pthread_mutex_init(&arena->lock, NULL) != 0) {
+        munmap(mem, total);
         return -1;
     }
 
     arena->base = (uint8_t *)mem;
     arena->arena_size = total;
     arena->policy = policy;
+    arena->lock_initialized = 1;
     arena->head = (BlockHeader *)mem;
     arena->head->magic = BLOCK_MAGIC;
-    arena->head->size = total - sizeof(BlockHeader) - FOOTER_SIZE;
+    arena->head->size = total - overhead;
     arena->head->requested_size = 0U;
     arena->head->is_free = 1;
     arena->head->pad0 = 0;
@@ -154,37 +264,50 @@ int alloc_init(ArenaAllocator *arena, size_t min_bytes, AllocPolicy policy) {
 }
 
 void alloc_destroy(ArenaAllocator *arena) {
-    if (arena == NULL || arena->base == NULL) {
+    if (arena == NULL) {
         return;
     }
-    munmap(arena->base, arena->arena_size);
-    arena->base = NULL;
-    arena->arena_size = 0U;
-    arena->head = NULL;
+    if (arena->base != NULL) {
+        munmap(arena->base, arena->arena_size);
+        arena->base = NULL;
+        arena->arena_size = 0U;
+        arena->head = NULL;
+    }
+    if (arena->lock_initialized) {
+        (void)pthread_mutex_destroy(&arena->lock);
+        arena->lock_initialized = 0;
+    }
 }
 
 void alloc_set_policy(ArenaAllocator *arena, AllocPolicy policy) {
-    if (arena != NULL) {
-        arena->policy = policy;
+    if (arena == NULL || !arena->lock_initialized) {
+        return;
     }
+    pthread_mutex_lock(&arena->lock);
+    arena->policy = policy;
+    pthread_mutex_unlock(&arena->lock);
 }
 
 void *my_malloc(ArenaAllocator *arena, size_t size) {
-    if (arena == NULL || arena->base == NULL) {
+    if (arena == NULL || arena->base == NULL || !arena->lock_initialized) {
         return NULL;
     }
-    size_t needed = align16(size);
-    BlockHeader *cand = find_candidate(arena, needed);
-    if (cand == NULL) {
-        return NULL;
-    }
-    split_block(cand, needed, size);
-    return payload_ptr(cand);
+    pthread_mutex_lock(&arena->lock);
+    void *p = malloc_unlocked(arena, size);
+    pthread_mutex_unlock(&arena->lock);
+    return p;
 }
 
 void *my_calloc(ArenaAllocator *arena, size_t nmemb, size_t size) {
+    if (arena == NULL || arena->base == NULL || !arena->lock_initialized) {
+        return NULL;
+    }
     if (nmemb == 0U || size == 0U) {
-        return my_malloc(arena, 16U);
+        void *p = my_malloc(arena, 16U);
+        if (p != NULL) {
+            memset(p, 0, 16U);
+        }
+        return p;
     }
     if (nmemb > SIZE_MAX / size) {
         return NULL;
@@ -197,46 +320,14 @@ void *my_calloc(ArenaAllocator *arena, size_t nmemb, size_t size) {
     return p;
 }
 
-static BlockHeader *block_from_payload(const ArenaAllocator *arena, void *ptr, AllocStatus *status_out) {
-    uintptr_t p = (uintptr_t)ptr;
-    uintptr_t start = (uintptr_t)arena->base;
-    uintptr_t end = start + arena->arena_size;
-    if (p < start + sizeof(BlockHeader) || p >= end) {
-        *status_out = ALLOC_ERR_OUT_OF_ARENA;
-        return NULL;
-    }
-    BlockHeader *blk = (BlockHeader *)(((uint8_t *)ptr) - sizeof(BlockHeader));
-    if (blk->magic != BLOCK_MAGIC) {
-        *status_out = ALLOC_ERR_INVALID_MAGIC;
-        return NULL;
-    }
-    if (!verify_footer_canary(blk)) {
-        *status_out = ALLOC_ERR_CANARY_CORRUPTED;
-        return NULL;
-    }
-    if (blk->is_free) {
-        *status_out = ALLOC_ERR_DOUBLE_FREE;
-        return NULL;
-    }
-    *status_out = ALLOC_OK;
-    return blk;
-}
-
 AllocStatus my_free_checked(ArenaAllocator *arena, void *ptr) {
-    if (arena == NULL || arena->base == NULL) {
+    if (arena == NULL || arena->base == NULL || !arena->lock_initialized) {
         return ALLOC_ERR_OUT_OF_ARENA;
     }
-    if (ptr == NULL) {
-        return ALLOC_OK;
-    }
-    AllocStatus st = ALLOC_OK;
-    BlockHeader *blk = block_from_payload(arena, ptr, &st);
-    if (blk == NULL) {
-        return st;
-    }
-    blk->is_free = 1;
-    coalesce(blk);
-    return ALLOC_OK;
+    pthread_mutex_lock(&arena->lock);
+    AllocStatus st = free_checked_unlocked(arena, ptr);
+    pthread_mutex_unlock(&arena->lock);
+    return st;
 }
 
 void my_free(ArenaAllocator *arena, void *ptr) {
@@ -244,6 +335,9 @@ void my_free(ArenaAllocator *arena, void *ptr) {
 }
 
 void *my_realloc(ArenaAllocator *arena, void *ptr, size_t new_size) {
+    if (arena == NULL || arena->base == NULL || !arena->lock_initialized) {
+        return NULL;
+    }
     if (ptr == NULL) {
         return my_malloc(arena, new_size);
     }
@@ -251,14 +345,21 @@ void *my_realloc(ArenaAllocator *arena, void *ptr, size_t new_size) {
         my_free(arena, ptr);
         return NULL;
     }
-    AllocStatus st = ALLOC_OK;
-    BlockHeader *blk = block_from_payload(arena, ptr, &st);
-    if (blk == NULL) {
+    size_t needed = 0U;
+    if (align16_checked(new_size, &needed) != 0 || needed >= arena->arena_size) {
         return NULL;
     }
-    size_t needed = align16(new_size);
+
+    pthread_mutex_lock(&arena->lock);
+    AllocStatus st = ALLOC_OK;
+    BlockHeader *blk = block_from_payload_unlocked(arena, ptr, &st);
+    if (blk == NULL) {
+        pthread_mutex_unlock(&arena->lock);
+        return NULL;
+    }
     if (blk->size >= needed) {
-        split_block(blk, needed, new_size);
+        split_block_unlocked(blk, needed, new_size);
+        pthread_mutex_unlock(&arena->lock);
         return ptr;
     }
     if (blk->next != NULL && blk->next->is_free) {
@@ -270,45 +371,89 @@ void *my_realloc(ArenaAllocator *arena, void *ptr, size_t new_size) {
             if (rhs->next != NULL) {
                 rhs->next->prev = blk;
             }
-            split_block(blk, needed, new_size);
+            split_block_unlocked(blk, needed, new_size);
+            pthread_mutex_unlock(&arena->lock);
             return ptr;
         }
     }
-    void *next_ptr = my_malloc(arena, new_size);
+    size_t copy_bytes = blk->requested_size < new_size ? blk->requested_size : new_size;
+    void *next_ptr = malloc_unlocked(arena, new_size);
     if (next_ptr == NULL) {
+        pthread_mutex_unlock(&arena->lock);
         return NULL;
     }
-    size_t copy_bytes = blk->requested_size < new_size ? blk->requested_size : new_size;
     if (copy_bytes > 0U) {
         memcpy(next_ptr, ptr, copy_bytes);
     }
-    my_free(arena, ptr);
+    (void)free_checked_unlocked(arena, ptr);
+    pthread_mutex_unlock(&arena->lock);
     return next_ptr;
 }
 
-AllocStatus alloc_validate_heap(const ArenaAllocator *arena) {
-    if (arena == NULL || arena->base == NULL) {
+AllocStatus alloc_validate_heap(ArenaAllocator *arena) {
+    if (arena == NULL || arena->base == NULL || !arena->lock_initialized) {
         return ALLOC_ERR_OUT_OF_ARENA;
     }
+    pthread_mutex_lock(&arena->lock);
     const BlockHeader *cur = arena->head;
+    const BlockHeader *prev = NULL;
+    size_t accounted = 0U;
+    size_t max_blocks = arena->arena_size / sizeof(BlockHeader);
+    size_t count = 0U;
+    AllocStatus res = ALLOC_OK;
+
     while (cur != NULL) {
+        if (++count > max_blocks) {
+            res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
+            break;
+        }
         if (cur->magic != BLOCK_MAGIC) {
-            return ALLOC_ERR_INVALID_MAGIC;
+            res = ALLOC_ERR_INVALID_MAGIC;
+            break;
+        }
+        if (cur->prev != prev) {
+            res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
+            break;
+        }
+        size_t span = sizeof(BlockHeader) + cur->size + FOOTER_SIZE;
+        if (span > arena->arena_size - accounted) {
+            res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
+            break;
         }
         if (!verify_footer_canary(cur)) {
-            return ALLOC_ERR_CANARY_CORRUPTED;
+            res = ALLOC_ERR_CANARY_CORRUPTED;
+            break;
         }
+        if (cur->next != NULL) {
+            const uint8_t *expected_next = ((const uint8_t *)cur) + span;
+            if ((const uint8_t *)cur->next != expected_next) {
+                res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
+                break;
+            }
+            if (cur->is_free && cur->next->is_free) {
+                res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
+                break;
+            }
+        }
+        accounted += span;
+        prev = cur;
         cur = cur->next;
     }
-    return ALLOC_OK;
+
+    if (res == ALLOC_OK && accounted != arena->arena_size) {
+        res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
+    }
+    pthread_mutex_unlock(&arena->lock);
+    return res;
 }
 
-AllocStats alloc_get_stats(const ArenaAllocator *arena) {
+AllocStats alloc_get_stats(ArenaAllocator *arena) {
     AllocStats st;
     memset(&st, 0, sizeof(st));
-    if (arena == NULL || arena->base == NULL) {
+    if (arena == NULL || arena->base == NULL || !arena->lock_initialized) {
         return st;
     }
+    pthread_mutex_lock(&arena->lock);
     st.arena_bytes = arena->arena_size;
     const BlockHeader *cur = arena->head;
     while (cur != NULL) {
@@ -325,5 +470,6 @@ AllocStats alloc_get_stats(const ArenaAllocator *arena) {
         }
         cur = cur->next;
     }
+    pthread_mutex_unlock(&arena->lock);
     return st;
 }

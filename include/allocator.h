@@ -1,6 +1,7 @@
 #ifndef TINKERVERSE_ALLOCATOR_H
 #define TINKERVERSE_ALLOCATOR_H
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -15,7 +16,8 @@ typedef enum {
     ALLOC_ERR_OUT_OF_ARENA = 1,
     ALLOC_ERR_INVALID_MAGIC = 2,
     ALLOC_ERR_DOUBLE_FREE = 3,
-    ALLOC_ERR_CANARY_CORRUPTED = 4
+    ALLOC_ERR_CANARY_CORRUPTED = 4,
+    ALLOC_ERR_STRUCTURAL_CORRUPTION = 5
 } AllocStatus;
 
 typedef struct BlockHeader {
@@ -43,6 +45,8 @@ typedef struct ArenaAllocator {
     size_t arena_size;
     BlockHeader *head;
     AllocPolicy policy;
+    pthread_mutex_t lock;
+    int lock_initialized;
 } ArenaAllocator;
 
 int alloc_init(ArenaAllocator *arena, size_t min_bytes, AllocPolicy policy);
@@ -55,7 +59,7 @@ void *my_realloc(ArenaAllocator *arena, void *ptr, size_t new_size);
 void my_free(ArenaAllocator *arena, void *ptr);
 AllocStatus my_free_checked(ArenaAllocator *arena, void *ptr);
 
-AllocStatus alloc_validate_heap(const ArenaAllocator *arena);
-AllocStats alloc_get_stats(const ArenaAllocator *arena);
+AllocStatus alloc_validate_heap(ArenaAllocator *arena);
+AllocStats alloc_get_stats(ArenaAllocator *arena);
 
 #endif

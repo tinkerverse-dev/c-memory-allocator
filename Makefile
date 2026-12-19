@@ -1,6 +1,6 @@
 CC ?= cc
-CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2 -Iinclude
-SAN_CFLAGS ?= -std=c11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude
+CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2 -pthread -Iinclude
+SAN_CFLAGS ?= -std=c11 -Wall -Wextra -Werror -g -O1 -pthread -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude
 
 CORE_SRCS = src/allocator.c
 BIN_SRCS = $(CORE_SRCS) src/main.c
