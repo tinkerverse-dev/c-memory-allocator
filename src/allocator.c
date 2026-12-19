@@ -162,8 +162,19 @@ static BlockHeader *block_from_payload_unlocked(const ArenaAllocator *arena, voi
     size_t visited = 0U;
     BlockHeader *cur = arena->head;
     while (cur != NULL && visited <= max_blocks) {
+        uintptr_t cur_addr = (uintptr_t)cur;
+        if (cur_addr < start || cur_addr > end - sizeof(BlockHeader) || ((cur_addr - start) & 15U) != 0U) {
+            *status_out = ALLOC_ERR_STRUCTURAL_CORRUPTION;
+            return NULL;
+        }
         if (cur->magic != BLOCK_MAGIC) {
             *status_out = ALLOC_ERR_INVALID_MAGIC;
+            return NULL;
+        }
+        size_t rem = (size_t)(end - cur_addr);
+        if ((cur->size & 15U) != 0U || rem < sizeof(BlockHeader) + FOOTER_SIZE
+            || cur->size > rem - sizeof(BlockHeader) - FOOTER_SIZE) {
+            *status_out = ALLOC_ERR_STRUCTURAL_CORRUPTION;
             return NULL;
         }
         if (payload_ptr(cur) == (uint8_t *)ptr) {
@@ -402,8 +413,15 @@ AllocStatus alloc_validate_heap(ArenaAllocator *arena) {
     size_t count = 0U;
     AllocStatus res = ALLOC_OK;
 
+    uintptr_t start = (uintptr_t)arena->base;
+    uintptr_t end = start + arena->arena_size;
     while (cur != NULL) {
         if (++count > max_blocks) {
+            res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
+            break;
+        }
+        uintptr_t cur_addr = (uintptr_t)cur;
+        if (cur_addr < start || cur_addr > end - sizeof(BlockHeader) || ((cur_addr - start) & 15U) != 0U) {
             res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
             break;
         }
@@ -415,11 +433,13 @@ AllocStatus alloc_validate_heap(ArenaAllocator *arena) {
             res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
             break;
         }
-        size_t span = sizeof(BlockHeader) + cur->size + FOOTER_SIZE;
-        if (span > arena->arena_size - accounted) {
+        size_t rem = arena->arena_size - accounted;
+        if ((cur->size & 15U) != 0U || rem < sizeof(BlockHeader) + FOOTER_SIZE
+            || cur->size > rem - sizeof(BlockHeader) - FOOTER_SIZE) {
             res = ALLOC_ERR_STRUCTURAL_CORRUPTION;
             break;
         }
+        size_t span = sizeof(BlockHeader) + cur->size + FOOTER_SIZE;
         if (!verify_footer_canary(cur)) {
             res = ALLOC_ERR_CANARY_CORRUPTED;
             break;

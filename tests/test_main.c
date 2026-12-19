@@ -204,6 +204,18 @@ static void test_safety_guards_and_corruption_detection(void) {
     assert(alloc_validate_heap(&a) == ALLOC_ERR_CANARY_CORRUPTED);
     assert(my_free_checked(&a, over) == ALLOC_ERR_CANARY_CORRUPTED);
 
+    /* Structural corruption: SIZE_MAX-wrapping block size & broken back-link (no UBSan wrap) */
+    size_t orig_size = a.head->size;
+    a.head->size = SIZE_MAX - 10U;
+    assert(alloc_validate_heap(&a) == ALLOC_ERR_STRUCTURAL_CORRUPTION);
+    assert(my_free_checked(&a, over) == ALLOC_ERR_STRUCTURAL_CORRUPTION);
+    a.head->size = orig_size;
+
+    BlockHeader *orig_prev = a.head->prev;
+    a.head->prev = a.head;
+    assert(alloc_validate_heap(&a) == ALLOC_ERR_STRUCTURAL_CORRUPTION);
+    a.head->prev = orig_prev;
+
     alloc_destroy(&a);
 }
 
