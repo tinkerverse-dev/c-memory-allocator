@@ -1,5 +1,8 @@
 # c-memory-allocator
 
+[![CI](https://github.com/tinkerverse-dev/c-memory-allocator/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/c-memory-allocator/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A POSIX `mmap()`-backed heap memory allocator written in C11 with zero external dependencies. It reserves page-rounded virtual memory arenas directly from the operating system, manages a doubly-linked block list with 16-byte aligned payloads, detects buffer overflows and invalid frees through magic headers and footer canaries, supports bidirectional coalescing and in-place `my_realloc` growth, and synchronizes concurrent callers with a per-arena `pthread_mutex_t`.
 
 ## Arena and Block Layout
